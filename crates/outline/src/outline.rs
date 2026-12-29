@@ -999,7 +999,6 @@ mod tests {
         );
     }
 
-
     #[gpui::test]
     async fn test_outline_follows_selection_with_preview_by_default(cx: &mut TestAppContext) {
         init_test(cx);
