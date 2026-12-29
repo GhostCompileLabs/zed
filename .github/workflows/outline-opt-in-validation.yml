@@ -51,7 +51,9 @@ jobs:
           cargo --version
           rustc --version
           df -h
-      - name: Compile and execute Outline and Picker regression tests
+      - name: Compile Outline and Picker regression tests
+        run: cargo test --locked -p outline -p picker --lib --no-run
+      - name: Run Outline and Picker regression tests
         run: cargo test --locked -p outline -p picker --lib --no-fail-fast
       - name: Report disk usage
         if: always()
