@@ -1,0 +1,115 @@
+name: Outline macOS manual-validation build
+
+on:
+  push:
+    branches: [ci/outline-macos-artifact-68349]
+    paths: [.github/workflows/outline-macos-artifact.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: outline-macos-artifact-68349
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Apple Silicon development app
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      SOURCE_SHA: f35fa6c6e8844278e205928ce1b92b4ef404ef47
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CXXFLAGS: "-stdlib=libc++"
+    steps:
+      - name: Check out the exact closed PR revision
+        uses: actions/checkout@v4
+        with:
+          ref: f35fa6c6e8844278e205928ce1b92b4ef404ef47
+          persist-credentials: false
+
+      - name: Verify runner and native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = arm64
+          df -h .
+          sysctl hw.memsize
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          fi
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          cmake --version
+          rustc --version --verbose
+          cargo --version
+          rustup target add aarch64-apple-darwin
+
+      - name: Prepare app bundle tools and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy --locked
+          script/generate-licenses
+          df -h .
+
+      - name: Compile Zed and CLI with embedded assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep development semantics; embed assets so no source checkout is required on the Mac.
+          export ZED_COMMIT_SHA="$SOURCE_SHA"
+          cargo build --locked --target aarch64-apple-darwin --package zed --package cli --bin zed --bin cli --features util/debug-embed
+          git diff --exit-code -- Cargo.lock
+          df -h .
+
+      - name: Bundle and ad-hoc sign the development app
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_BUNDLE_SKIP_BUILD=true
+          pushd crates/zed
+          cp Cargo.toml Cargo.toml.outline-backup
+          trap 'if [[ -f Cargo.toml.outline-backup ]]; then mv Cargo.toml.outline-backup Cargo.toml; fi' EXIT
+          sed -i '' 's/package.metadata.bundle-dev/package.metadata.bundle/' Cargo.toml
+          app_path=$(cargo bundle --target aarch64-apple-darwin --select-workspace-root | xargs)
+          mv Cargo.toml.outline-backup Cargo.toml
+          trap - EXIT
+          popd
+          test -d "$app_path/Contents/MacOS"
+          cp target/aarch64-apple-darwin/debug/zed "$app_path/Contents/MacOS/zed"
+          cp target/aarch64-apple-darwin/debug/cli "$app_path/Contents/MacOS/cli"
+          if [[ -f crates/zed/resources/Document.icns ]]; then
+            mkdir -p "$app_path/Contents/Resources"
+            cp crates/zed/resources/Document.icns "$app_path/Contents/Resources/Document.icns"
+          fi
+          # Test-only build; no release signing credentials or notarization.
+          codesign --force --deep --sign - "$app_path"
+          codesign --verify --deep --strict --verbose=2 "$app_path"
+          file "$app_path/Contents/MacOS/zed"
+          test "$(lipo -archs "$app_path/Contents/MacOS/zed")" = arm64
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$app_path" dist/Zed-Outline-68349-arm64.zip
+          printf '%s\n' "$SOURCE_SHA" > dist/SOURCE-COMMIT.txt
+          (cd dist && shasum -a 256 Zed-Outline-68349-arm64.zip > SHA256SUMS.txt)
+          du -sh "$app_path" dist/*
+
+      - name: Upload manual-validation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-outline-68349-macos-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Report remaining disk space
+        if: always()
+        run: df -h .
