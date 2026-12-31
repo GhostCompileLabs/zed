@@ -17,10 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
-          ref: 40ea7b15c789016c057dcc96435d2e6d39c48b1f
+          ref: 1eafeac4b4e9b783a68a6adcd8f7a3dad4f58a12
           persist-credentials: false
       - name: Verify reviewed revision
-        run: test "$(git rev-parse HEAD)" = "40ea7b15c789016c057dcc96435d2e6d39c48b1f"
+        run: test "$(git rev-parse HEAD)" = "1eafeac4b4e9b783a68a6adcd8f7a3dad4f58a12"
       - name: Formatting
         run: cargo fmt --all -- --check
   validation:
@@ -46,10 +46,10 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
-          ref: 40ea7b15c789016c057dcc96435d2e6d39c48b1f
+          ref: 1eafeac4b4e9b783a68a6adcd8f7a3dad4f58a12
           persist-credentials: false
       - name: Verify reviewed revision
-        run: test "$(git rev-parse HEAD)" = "40ea7b15c789016c057dcc96435d2e6d39c48b1f"
+        run: test "$(git rev-parse HEAD)" = "1eafeac4b4e9b783a68a6adcd8f7a3dad4f58a12"
       - name: Reclaim unused preinstalled toolchains
         run: |
           df -h
@@ -71,6 +71,36 @@ jobs:
       - name: Run Outline and Picker regression tests
         if: matrix.check == 'regression'
         run: cargo test --locked -p outline -p picker --lib --no-fail-fast
+      - name: Repeat Outline tests with fixed seeds
+        if: matrix.check == 'regression'
+        run: |
+          for seed in 0 1 42; do
+            SEED=$seed cargo test --locked -p outline -p picker --lib test_outline_
+          done
+      - name: Verify race test fails without the search ID guard
+        if: matrix.check == 'regression'
+        run: |
+          set -eu
+          file=crates/outline/src/outline.rs
+          trap 'git restore -- "$file"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/outline/src/outline.rs")
+          s = p.read_text()
+          guard = "                if search_id != this.delegate.latest_search_id {\n                    return;\n                }\n"
+          assert s.count(guard) == 1
+          p.write_text(s.replace(guard, ""))
+          PY
+          test_name=test_outline_clearing_query_invalidates_pending_search
+          if SEED=0 cargo test --locked -p outline -p picker --lib "$test_name" -- --nocapture > "$RUNNER_TEMP/mutant.log" 2>&1; then
+            cat "$RUNNER_TEMP/mutant.log"
+            exit 1
+          fi
+          tail -120 "$RUNNER_TEMP/mutant.log"
+          grep -F "$test_name" "$RUNNER_TEMP/mutant.log"
+          grep -F 'struct Second' "$RUNNER_TEMP/mutant.log"
+          grep -F 'struct First' "$RUNNER_TEMP/mutant.log"
+          grep -F 'test result: FAILED' "$RUNNER_TEMP/mutant.log"
       - name: Report disk usage
         if: always()
         run: |
