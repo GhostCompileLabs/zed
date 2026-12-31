@@ -18,7 +18,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 350
     env:
-      SOURCE_SHA: 40ea7b15c789016c057dcc96435d2e6d39c48b1f
+      SOURCE_SHA: b6385ca72d4880fb746991b0eeace0fa5f355d4e
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: "0"
@@ -29,7 +29,7 @@ jobs:
       - name: Check out the exact PR revision
         uses: actions/checkout@v4
         with:
-          ref: 40ea7b15c789016c057dcc96435d2e6d39c48b1f
+          ref: b6385ca72d4880fb746991b0eeace0fa5f355d4e
           persist-credentials: false
 
       - name: Verify runner and native toolchain
