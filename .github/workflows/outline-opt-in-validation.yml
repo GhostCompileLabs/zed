@@ -17,10 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
-          ref: ab9a340526225abe6d43a46ffcd3a6027adcc575
+          ref: f9a98a38f21958ec1b52c97c4842508b841ff3e0
           persist-credentials: false
       - name: Verify reviewed revision
-        run: test "$(git rev-parse HEAD)" = "ab9a340526225abe6d43a46ffcd3a6027adcc575"
+        run: test "$(git rev-parse HEAD)" = "f9a98a38f21958ec1b52c97c4842508b841ff3e0"
       - name: Formatting
         run: cargo fmt --all -- --check
   regression:
@@ -41,10 +41,10 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
-          ref: ab9a340526225abe6d43a46ffcd3a6027adcc575
+          ref: f9a98a38f21958ec1b52c97c4842508b841ff3e0
           persist-credentials: false
       - name: Verify reviewed revision
-        run: test "$(git rev-parse HEAD)" = "ab9a340526225abe6d43a46ffcd3a6027adcc575"
+        run: test "$(git rev-parse HEAD)" = "f9a98a38f21958ec1b52c97c4842508b841ff3e0"
       - name: Reclaim unused preinstalled toolchains
         run: |
           df -h
