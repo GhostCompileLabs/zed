@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     name: Build Apple Silicon development app
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 350
     env:
       SOURCE_SHA: f9a98a38f21958ec1b52c97c4842508b841ff3e0
