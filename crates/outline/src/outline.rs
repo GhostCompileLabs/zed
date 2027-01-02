@@ -1,21 +1,40 @@
 use std::ops::Range;
 use std::{cmp, sync::Arc};
 
-use editor::scroll::ScrollOffset;
-use editor::{Anchor, AnchorRangeExt, Editor, scroll::Autoscroll};
+use editor::scroll::{Autoscroll, ScrollAnchor};
+use editor::{Anchor, AnchorRangeExt, Editor};
 use editor::{MultiBufferOffset, RowHighlightOptions, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
+    ParentElement, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
 };
 use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry};
-use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
+use picker::{MatchLocation, Picker, PickerDelegate, PreviewLayout, PreviewUpdate};
+use settings::Settings;
 use theme::ActiveTheme;
 use ui::{ListItem, ListItemSpacing, prelude::*, utils::buffer_text_style};
 use workspace::{DismissDecision, ModalView};
 
+#[derive(Clone, Debug, PartialEq)]
+struct OutlineSettings {
+    follow_selection_with_preview: bool,
+}
+
+impl Settings for OutlineSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self {
+            follow_selection_with_preview: content
+                .outline
+                .as_ref()
+                .and_then(|settings| settings.follow_selection_with_preview)
+                .unwrap_or(true),
+        }
+    }
+}
+
 pub fn init(cx: &mut App) {
+    OutlineSettings::register(cx);
     cx.observe_new(OutlineView::register).detach();
     zed_actions::outline::TOGGLE_OUTLINE
         .set(|view, window, cx| {
@@ -130,6 +149,7 @@ impl ModalView for OutlineView {
         cx: &mut Context<Self>,
     ) -> DismissDecision {
         self.picker.update(cx, |picker, cx| {
+            picker.delegate.pending_reveal = None;
             picker.delegate.restore_active_editor(window, cx)
         });
         DismissDecision::Dismiss(true)
@@ -173,7 +193,7 @@ impl OutlineView {
         cx: &mut Context<Self>,
     ) -> OutlineView {
         let project = editor.read(cx).project().cloned();
-        let delegate = OutlineViewDelegate::new(cx.entity().downgrade(), outline, editor, cx);
+        let delegate = OutlineViewDelegate::new(cx.entity().downgrade(), outline, editor);
         let picker = cx.new(|cx| {
             let picker = if let Some(project) = project {
                 let preview = picker_preview::editor_preview(project, window, cx);
@@ -197,8 +217,12 @@ struct OutlineViewDelegate {
     active_editor: Entity<Editor>,
     outline: Arc<Outline<Anchor>>,
     selected_match_index: usize,
-    prev_scroll_position: Option<Point<ScrollOffset>>,
+    latest_search_id: usize,
+    search_pending: bool,
+    pending_reveal: Option<Task<()>>,
+    prev_scroll_anchor: Option<ScrollAnchor>,
     matches: Vec<OutlineSearchEntry>,
+    preview_layout: Option<PreviewLayout>,
 }
 
 enum OutlineRowHighlights {}
@@ -208,49 +232,81 @@ impl OutlineViewDelegate {
         outline_view: WeakEntity<OutlineView>,
         outline: Outline<Anchor>,
         editor: Entity<Editor>,
-
-        cx: &mut Context<OutlineView>,
     ) -> Self {
         Self {
             outline_view,
             matches: Default::default(),
             selected_match_index: 0,
-            prev_scroll_position: Some(editor.update(cx, |editor, cx| editor.scroll_position(cx))),
+            latest_search_id: 0,
+            search_pending: false,
+            pending_reveal: None,
+            prev_scroll_anchor: None,
             active_editor: editor,
             outline: Arc::new(outline),
+            preview_layout: None,
         }
     }
 
     fn restore_active_editor(&mut self, window: &mut Window, cx: &mut App) {
         self.active_editor.update(cx, |editor, cx| {
             editor.clear_row_highlights::<OutlineRowHighlights>();
-            if let Some(scroll_position) = self.prev_scroll_position {
-                editor.set_scroll_position(scroll_position, window, cx);
+            if let Some(anchor) = self.prev_scroll_anchor.take() {
+                editor.set_scroll_anchor(anchor, window, cx);
             }
+            cx.notify();
         })
+    }
+
+    fn is_active(&self, cx: &App) -> bool {
+        self.active_editor
+            .read(cx)
+            .workspace()
+            .and_then(|workspace| workspace.read(cx).active_modal::<OutlineView>(cx))
+            .is_some_and(|modal| modal == self.outline_view)
     }
 
     fn set_selected_index(
         &mut self,
         ix: usize,
         navigate: bool,
-
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) {
-        let Some(selected_match) = self.matches.get(ix) else {
-            self.selected_match_index = self.matches.len();
+        self.selected_match_index = ix.min(self.matches.len());
+        if !navigate {
             return;
-        };
+        }
 
-        self.selected_match_index = ix;
+        if ix >= self.matches.len() {
+            self.active_editor.update(cx, |editor, cx| {
+                editor.clear_row_highlights::<OutlineRowHighlights>();
+                cx.notify();
+            });
+            return;
+        }
 
-        if navigate {
-            let outline_item = &self.outline.items[selected_match.candidate_id()];
+        if matches!(self.preview_layout, None | Some(PreviewLayout::Hidden))
+            || OutlineSettings::get_global(cx).follow_selection_with_preview
+        {
+            self.reveal_selected_match(cx);
+        }
+    }
 
+    fn selected_item(&self) -> Option<&OutlineItem<Anchor>> {
+        let selected_match = self.matches.get(self.selected_match_index)?;
+        self.outline.items.get(selected_match.candidate_id())
+    }
+
+    fn reveal_selected_match(&mut self, cx: &mut Context<Picker<OutlineViewDelegate>>) {
+        if let Some(range) = self.selected_item().map(|item| item.range.clone()) {
             self.active_editor.update(cx, |active_editor, cx| {
+                self.prev_scroll_anchor.get_or_insert_with(|| {
+                    active_editor
+                        .scroll_manager
+                        .native_anchor(&active_editor.display_snapshot(cx), cx)
+                });
                 active_editor.clear_row_highlights::<OutlineRowHighlights>();
                 active_editor.highlight_rows::<OutlineRowHighlights>(
-                    outline_item.range.start..outline_item.range.end,
+                    range.start..range.end,
                     |cx| cx.theme().colors().editor_highlighted_line_background,
                     RowHighlightOptions {
                         autoscroll: true,
@@ -291,6 +347,41 @@ impl PickerDelegate for OutlineViewDelegate {
         false
     }
 
+    fn preview_layout_changed(
+        &mut self,
+        layout: PreviewLayout,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        if self.preview_layout == Some(layout) {
+            return;
+        }
+        self.pending_reveal = None;
+        if !OutlineSettings::get_global(cx).follow_selection_with_preview {
+            match (self.preview_layout, layout) {
+                (Some(PreviewLayout::Right | PreviewLayout::Below), PreviewLayout::Hidden) => {
+                    // An edit in the same event cycle may not have started its search yet.
+                    self.pending_reveal = Some(cx.spawn(async |picker, cx| {
+                        if let Some(picker) = picker.upgrade() {
+                            picker.update(cx, |picker, cx| {
+                                let delegate = &mut picker.delegate;
+                                if !delegate.search_pending && delegate.is_active(cx) {
+                                    delegate.reveal_selected_match(cx);
+                                }
+                            });
+                        }
+                    }));
+                }
+                (Some(PreviewLayout::Hidden), PreviewLayout::Right | PreviewLayout::Below) => {
+                    self.restore_active_editor(window, cx);
+                }
+                _ => {}
+            }
+        }
+
+        self.preview_layout = Some(layout);
+    }
+
     fn set_selected_index(
         &mut self,
         ix: usize,
@@ -301,8 +392,7 @@ impl PickerDelegate for OutlineViewDelegate {
     }
 
     fn try_get_preview_data_for_match(&self, cx: &App) -> Option<PreviewUpdate> {
-        let selected_match = self.matches.get(self.selected_match_index)?;
-        let outline_item = self.outline.items.get(selected_match.candidate_id())?;
+        let outline_item = self.selected_item()?;
         let multi_buffer = self.active_editor.read(cx).buffer().clone();
         let (buffer, start) = multi_buffer
             .read(cx)
@@ -330,75 +420,86 @@ impl PickerDelegate for OutlineViewDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) -> Task<()> {
-        let is_query_empty = query.is_empty();
-        if is_query_empty {
+        // Clearing the query must also invalidate searches already in flight.
+        self.latest_search_id += 1;
+        let search_id = self.latest_search_id;
+        self.search_pending = !query.is_empty();
+        if !self.search_pending {
+            // Hiding the preview can reveal the selection before a spawned task runs.
             self.restore_active_editor(window, cx);
+            self.matches = (0..self.outline.items.len())
+                .map(|candidate_id| {
+                    OutlineSearchEntry::Match(StringMatch {
+                        candidate_id,
+                        score: Default::default(),
+                        positions: Default::default(),
+                        string: Default::default(),
+                    })
+                })
+                .collect();
+
+            let (buffer, cursor_offset) = self.active_editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                // Preserve the opening viewport for default navigation. Preview-only
+                // browsing captures it lazily when the editor first follows a match.
+                if OutlineSettings::get_global(cx).follow_selection_with_preview {
+                    self.prev_scroll_anchor =
+                        Some(editor.scroll_manager.native_anchor(&snapshot, cx));
+                }
+                let cursor_offset = editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&snapshot)
+                    .head();
+                (snapshot.buffer().clone(), cursor_offset)
+            });
+            let index = self
+                .outline
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, item)| {
+                    let range = item.range.to_offset(&buffer);
+                    range.contains(&cursor_offset).then_some((ix, item.depth))
+                })
+                .max_by_key(|(ix, depth)| (*depth, cmp::Reverse(*ix)))
+                .map(|(ix, _)| ix)
+                .unwrap_or(0);
+            self.set_selected_index(index, false, cx);
+            return Task::ready(());
         }
 
         let outline = self.outline.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let matches = if is_query_empty {
-                outline
-                    .items
+            let matches = outline
+                .search(&query, cx.background_executor().clone())
+                .await;
+            let Some(picker) = this.upgrade() else {
+                return;
+            };
+            picker.update(cx, |this, cx| {
+                if search_id != this.delegate.latest_search_id {
+                    return;
+                }
+                this.delegate.search_pending = false;
+                this.delegate.matches = matches;
+                let index = this
+                    .delegate
+                    .matches
                     .iter()
                     .enumerate()
-                    .map(|(index, _)| {
-                        OutlineSearchEntry::Match(StringMatch {
-                            candidate_id: index,
-                            score: Default::default(),
-                            positions: Default::default(),
-                            string: Default::default(),
-                        })
+                    .filter_map(|(ix, entry)| {
+                        entry
+                            .as_match()
+                            .filter(|m| !m.positions.is_empty())
+                            .map(|m| (ix, m.score))
                     })
-                    .collect()
-            } else {
-                outline
-                    .search(&query, cx.background_executor().clone())
-                    .await
-            };
+                    .max_by(|(ix_a, a), (ix_b, b)| a.total_cmp(b).then(ix_b.cmp(ix_a)))
+                    .map(|(ix, _)| ix)
+                    .unwrap_or(0);
 
-            let _ = this.update(cx, |this, cx| {
-                this.delegate.matches = matches;
-                let selected_index = if is_query_empty {
-                    let (buffer, cursor_offset) =
-                        this.delegate.active_editor.update(cx, |editor, cx| {
-                            let snapshot = editor.display_snapshot(cx);
-                            let cursor_offset = editor
-                                .selections
-                                .newest::<MultiBufferOffset>(&snapshot)
-                                .head();
-                            (snapshot.buffer().clone(), cursor_offset)
-                        });
-                    this.delegate
-                        .matches
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(ix, entry)| {
-                            let item = &this.delegate.outline.items[entry.candidate_id()];
-                            let range = item.range.to_offset(&buffer);
-                            range.contains(&cursor_offset).then_some((ix, item.depth))
-                        })
-                        .max_by_key(|(ix, depth)| (*depth, cmp::Reverse(*ix)))
-                        .map(|(ix, _)| ix)
-                        .unwrap_or(0)
-                } else {
-                    this.delegate
-                        .matches
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(ix, entry)| {
-                            entry
-                                .as_match()
-                                .filter(|m| !m.positions.is_empty())
-                                .map(|m| (ix, m.score))
-                        })
-                        .max_by(|(ix_a, a), (ix_b, b)| a.total_cmp(b).then(ix_b.cmp(ix_a)))
-                        .map(|(ix, _)| ix)
-                        .unwrap_or(0)
-                };
-
-                this.delegate
-                    .set_selected_index(selected_index, !is_query_empty, cx);
+                // A dismissed picker can finish searching while stashed for ReopenLastPicker.
+                let navigate = this.delegate.is_active(cx);
+                this.delegate.set_selected_index(index, navigate, cx);
             });
         })
     }
@@ -409,24 +510,19 @@ impl PickerDelegate for OutlineViewDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) {
-        self.prev_scroll_position.take();
-        self.set_selected_index(self.selected_match_index, true, cx);
-
-        self.active_editor.update(cx, |active_editor, cx| {
-            let highlight = active_editor
-                .highlighted_rows::<OutlineRowHighlights>(cx)
-                .next();
-            if let Some((rows, _)) = highlight {
+        if let Some(start) = self.selected_item().map(|item| item.range.start) {
+            self.prev_scroll_anchor = None;
+            self.active_editor.update(cx, |active_editor, cx| {
                 active_editor.change_selections(
                     SelectionEffects::scroll(Autoscroll::center()).unfold(),
                     window,
                     cx,
-                    |s| s.select_ranges([rows.start..rows.start]),
+                    |s| s.select_ranges([start..start]),
                 );
                 active_editor.clear_row_highlights::<OutlineRowHighlights>();
                 window.focus(&active_editor.focus_handle(cx), cx);
-            }
-        });
+            });
+        }
 
         self.dismissed(window, cx);
     }
@@ -494,7 +590,7 @@ pub fn render_item<T, M: IntoIterator<Item = Range<usize>>>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{cell::Cell, rc::Rc, time::Duration};
 
     use super::*;
     use futures::stream::StreamExt as _;
@@ -957,6 +1053,715 @@ mod tests {
         );
     }
 
+    fn set_preview_following(enabled: bool, cx: &mut App) {
+        SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .outline
+                    .get_or_insert_default()
+                    .follow_selection_with_preview = Some(enabled);
+            });
+        });
+    }
+
+    async fn setup_outline_preview(
+        cx: &mut TestAppContext,
+        follow_selection_with_preview: Option<bool>,
+    ) -> (Entity<Workspace>, Entity<Editor>, &mut VisualTestContext) {
+        init_test(cx);
+        if let Some(enabled) = follow_selection_with_preview {
+            cx.update(|cx| set_preview_following(enabled, cx));
+        }
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "a.rs": format!(
+                    "struct First;\n{}struct Second;\n",
+                    "\n".repeat(200)
+                )
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+
+        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
+
+        let worktree_id = workspace.update(cx, |workspace, cx| {
+            workspace.project().update(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            })
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+
+        (workspace, editor, cx)
+    }
+
+    #[gpui::test]
+    async fn test_outline_default_search_layout_and_reopen(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, None).await;
+        let outline = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewBelow);
+        outline.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx)
+        });
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        assert_single_caret_at_row(&editor, 0, cx);
+        outline.update_in(cx, |picker, window, cx| {
+            picker.set_query("Missing", window, cx)
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(outline_names(&outline, cx).is_empty());
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        outline.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx)
+        });
+        outline.update_in(cx, |picker, window, cx| picker.set_query("", window, cx));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(
+            outline_names(&outline, cx),
+            vec!["struct First", "struct Second"]
+        );
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(scroll_y(&editor, cx), 0.);
+        cx.dispatch_action(menu::Cancel);
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        cx.dispatch_action(menu::Confirm);
+        assert_single_caret_at_row(&editor, 201, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_restore_after_display_changes_default(cx: &mut TestAppContext) {
+        check_restore_after_display_changes(cx, true).await;
+    }
+
+    #[gpui::test]
+    async fn test_outline_restore_after_display_changes_preview_only(cx: &mut TestAppContext) {
+        check_restore_after_display_changes(cx, false).await;
+    }
+
+    async fn check_restore_after_display_changes(cx: &mut TestAppContext, follow: bool) {
+        use editor::display_map::DisplayRow;
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(follow)).await;
+        let buffer = editor.update(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().unwrap()
+        });
+        let first_blank = "struct First;\n".len();
+        buffer.update(cx, |buffer, cx| {
+            let marker = first_blank + 69;
+            buffer.edit([(marker..marker, "// viewport")], None, cx);
+        });
+        cx.run_until_parked();
+        let top = |cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let row = editor.scroll_position(cx).y;
+                let line = editor.display_snapshot(cx).line(DisplayRow(row as u32));
+                assert_eq!(line, "// viewport", "restored row {row}");
+                assert_eq!(row.fract(), 0.5);
+                row
+            })
+        };
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 70.5), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(top(cx), 70.5);
+        for change in ["delete", "fold", "wrap", "resize"] {
+            let before = top(cx);
+            let outline = open_outline_view(&workspace, cx);
+            cx.dispatch_action(picker::SetPreviewRight);
+            outline.update_in(cx, |picker, window, cx| {
+                picker.set_query("Second", window, cx)
+            });
+            cx.executor().advance_clock(Duration::from_millis(200));
+            if !follow {
+                assert_eq!(top(cx), before);
+                cx.dispatch_action(picker::SetPreviewHidden);
+                cx.executor().advance_clock(Duration::from_millis(200));
+            }
+            assert!(scroll_y(&editor, cx) > before, "{change}");
+            match change {
+                "delete" => buffer.update(cx, |buffer, cx| {
+                    buffer.edit([(first_blank..first_blank + 10, "")], None, cx);
+                }),
+                "fold" => editor.update_in(cx, |editor, window, cx| {
+                    editor.fold_ranges(
+                        vec![
+                            MultiBufferOffset(first_blank + 5)..MultiBufferOffset(first_blank + 15),
+                        ],
+                        false,
+                        window,
+                        cx,
+                    );
+                }),
+                "wrap" => {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_soft_wrap();
+                        cx.notify();
+                    });
+                    buffer.update(cx, |buffer, cx| {
+                        buffer.edit(
+                            [(
+                                first_blank..first_blank,
+                                format!("// {}", "word ".repeat(100)),
+                            )],
+                            None,
+                            cx,
+                        );
+                    });
+                }
+                _ => cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(480.))),
+            }
+            cx.run_until_parked();
+            if !follow {
+                cx.dispatch_action(picker::SetPreviewBelow);
+                cx.executor().advance_clock(Duration::from_millis(200));
+                assert!(highlighted_display_rows(&editor, cx).is_empty());
+                top(cx);
+            }
+            cx.dispatch_action(menu::Cancel);
+            cx.executor().advance_clock(Duration::from_millis(200));
+            assert!(highlighted_display_rows(&editor, cx).is_empty());
+            let after = top(cx);
+            match change {
+                "delete" | "fold" => assert_eq!(after, before - 10., "{change}"),
+                "wrap" => assert!(after > before, "{change}"),
+                _ => assert_ne!(after, before, "{change}"),
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_default_cancel_restores_opening_viewport(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, None).await;
+        open_outline_view(&workspace, cx);
+        let original = scroll_y(&editor, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 70.5), window, cx);
+        });
+        assert_eq!(scroll_y(&editor, cx), 70.5);
+        cx.dispatch_action(menu::Cancel);
+        assert_eq!(scroll_y(&editor, cx), original);
+    }
+
+    #[gpui::test]
+    async fn test_outline_follows_selection_with_preview_by_default(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, None).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        assert_eq!(outline_names(&outline_view, cx).len(), 2);
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert_eq!(
+            outline_view.read_with(cx, |picker, _| picker.delegate.selected_index()),
+            1
+        );
+        assert!(!highlighted_display_rows(&editor, cx).is_empty());
+        let navigated_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+        assert_ne!(navigated_scroll, initial_scroll);
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(!highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            navigated_scroll
+        );
+
+        cx.dispatch_action(menu::Cancel);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_toggle_preview_reveals_current_selection(cx: &mut TestAppContext) {
+        check_toggle(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn test_outline_repeated_hidden_preserves_reveal(cx: &mut TestAppContext) {
+        check_toggle(cx, true).await;
+    }
+
+    async fn check_toggle(cx: &mut TestAppContext, repeated: bool) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let picker = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        let original = scroll_y(&editor, cx);
+        cx.dispatch_action(menu::SelectNext);
+        cx.run_until_parked();
+        assert_eq!(picker.read_with(cx, |p, _| p.delegate.selected_index()), 1);
+        assert_eq!(scroll_y(&editor, cx), original);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(picker::TogglePreview), cx);
+            if repeated {
+                window.dispatch_action(Box::new(picker::SetPreviewHidden), cx);
+            }
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |p, _| {
+            assert_eq!(p.delegate.selected_index(), 1);
+            assert!(matches!(
+                p.delegate.preview_layout,
+                Some(PreviewLayout::Hidden)
+            ));
+        });
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        assert!(scroll_y(&editor, cx) > original);
+        cx.dispatch_action(picker::TogglePreview);
+        cx.run_until_parked();
+        assert_eq!(scroll_y(&editor, cx), original);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_outline_editor_stays_put_while_preview_is_visible(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let preview = Rc::new(Cell::new(None));
+        let subscription = cx.update(|_, cx| {
+            let preview = preview.clone();
+            cx.observe_new(move |editor: &mut Editor, _, cx| {
+                if editor.mode().is_full() && editor.read_only(cx) {
+                    preview.set(Some(cx.entity()));
+                }
+            })
+        });
+        let outline_view = open_outline_view(&workspace, cx);
+        drop(subscription);
+        let preview = preview.take().expect("expected a read-only preview editor");
+        cx.dispatch_action(picker::SetPreviewRight);
+
+        assert_eq!(outline_names(&outline_view, cx).len(), 2);
+
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert_eq!(
+            outline_view.read_with(cx, |picker, _| picker.delegate.selected_index()),
+            1
+        );
+
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        assert_preview_line(&preview, "struct Second;", cx);
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("First", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct First"]);
+        assert_preview_line(&preview, "struct First;", cx);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+        assert_preview_line(&preview, "struct Second;", cx);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewBelow);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        assert_ne!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+
+        cx.dispatch_action(menu::Confirm);
+
+        assert_single_caret_at_row(&editor, 201, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_click_confirms_visible_preview(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        let second = cx
+            .debug_bounds("outline-second-item")
+            .expect("expected second symbol");
+        cx.simulate_click(second.center(), Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_single_caret_at_row(&editor, 201, cx);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_outline_hiding_preview_during_unsuccessful_search(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 70.5), window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(scroll_y(&editor, cx), 70.5);
+
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("NoSuchSymbol", window, cx);
+            window.dispatch_action(Box::new(picker::SetPreviewHidden), cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert!(outline_names(&outline_view, cx).is_empty());
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(scroll_y(&editor, cx), 70.5);
+        assert_single_caret_at_row(&editor, 0, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_hide_and_cancel_does_not_reveal_after_reopen(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.dispatch_action(menu::SelectNext);
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(picker::SetPreviewHidden), cx);
+            window.dispatch_action(Box::new(menu::Cancel), cx);
+        });
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(scroll_y(&editor, cx), 0.);
+    }
+
+    #[gpui::test]
+    async fn test_outline_hiding_preview_waits_for_latest_match(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewBelow);
+
+        // Inspect the editor before either search gets a chance to run.
+        let (first, second) = outline_view.update_in(cx, |picker, window, cx| {
+            let first = picker.delegate.update_matches("First".into(), window, cx);
+            let second = picker.delegate.update_matches("Second".into(), window, cx);
+            picker
+                .delegate
+                .preview_layout_changed(PreviewLayout::Hidden, window, cx);
+            (first, second)
+        });
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        first.await;
+        second.await;
+
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        assert_single_caret_at_row(&editor, 0, cx);
+        cx.dispatch_action(menu::Confirm);
+        assert_single_caret_at_row(&editor, 201, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_showing_preview_notifies_without_scrolling(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        // Anchor row zero to the buffer. The initial Anchor::Min has the same offset
+        // but restoring it after autoscroll would itself trigger a notification.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 0.), window, cx);
+        });
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![0]);
+        assert_eq!(scroll_y(&editor, cx), 0.);
+
+        let mut notifications = cx.notifications(&editor);
+        cx.dispatch_action(picker::SetPreviewRight);
+        assert!(futures::poll!(notifications.next()).is_ready());
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(scroll_y(&editor, cx), 0.);
+    }
+
+    #[gpui::test]
+    async fn test_outline_restores_scroll_anchor_after_buffer_edit(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        let buffer = editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 70.5), window, cx);
+            editor.buffer().read(cx).as_singleton().unwrap()
+        });
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(scroll_y(&editor, cx), 70.5);
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        assert_ne!(scroll_y(&editor, cx), 70.5);
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "\n".repeat(10))], None, cx);
+        });
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(scroll_y(&editor, cx), 80.5);
+    }
+
+    #[gpui::test]
+    async fn test_outline_clearing_query_then_hiding_preview(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("", window, cx);
+        });
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![0]);
+    }
+
+    #[gpui::test]
+    async fn test_outline_clearing_query_invalidates_pending_search(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        set_single_caret_at_row(&editor, 10, cx);
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+
+        // Keep the old task alive so it finishes after the reset regardless of scheduling.
+        let pending = outline_view.update_in(cx, |picker, window, cx| {
+            let pending = picker.delegate.update_matches("Second".into(), window, cx);
+            picker.update_matches(String::new(), window, cx);
+            pending
+        });
+        cx.dispatch_action(picker::SetPreviewHidden);
+        pending.await;
+        cx.run_until_parked();
+
+        assert_eq!(
+            outline_names(&outline_view, cx),
+            vec!["struct First", "struct Second"]
+        );
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![0]);
+        assert_single_caret_at_row(&editor, 10, cx);
+        cx.dispatch_action(menu::Confirm);
+        assert_single_caret_at_row(&editor, 0, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_confirm_without_matches_keeps_caret(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        set_single_caret_at_row(&editor, 10, cx);
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(!highlighted_display_rows(&editor, cx).is_empty());
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("NoSuchSymbol", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(outline_names(&outline_view, cx).is_empty());
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        cx.dispatch_action(menu::Confirm);
+        assert_single_caret_at_row(&editor, 10, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_reopen_restores_current_scroll(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewHidden);
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.dispatch_action(menu::Cancel);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 70.), window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        let scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+        assert_eq!(scroll.y, 70.0);
+
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<OutlineView>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .picker
+                    .clone()
+            }),
+            outline_view
+        );
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            scroll
+        );
+    }
+
+    #[gpui::test]
+    async fn test_inactive_outline_preserves_active_outline_highlight(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let previous = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+
+        let current = open_outline_view(&workspace, cx);
+        assert_ne!(previous, current);
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+
+        for query in ["First", "NoSuchSymbol"] {
+            previous
+                .update_in(cx, |picker, window, cx| {
+                    picker.delegate.update_matches(query.into(), window, cx)
+                })
+                .await;
+            assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_outline_reopen_uses_current_setting(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.dispatch_action(menu::SelectNext);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        cx.dispatch_action(menu::Cancel);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|_, cx| set_preview_following(true, cx));
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+    }
+
+    #[gpui::test]
+    async fn test_outline_opening_preview_undoes_editor_navigation(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewHidden);
+
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert!(!highlighted_display_rows(&editor, cx).is_empty());
+        assert_ne!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
+        assert_eq!(
+            outline_view.read_with(cx, |picker, _| picker.delegate.selected_index()),
+            1
+        );
+
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(menu::Cancel);
+    }
+
     fn open_outline_view(
         workspace: &Entity<Workspace>,
         cx: &mut VisualTestContext,
@@ -993,6 +1798,19 @@ mod tests {
                 .map(|hit| items[hit.candidate_id()].text.clone())
                 .collect::<Vec<_>>()
         })
+    }
+
+    fn assert_preview_line(preview: &Entity<Editor>, expected: &str, cx: &mut VisualTestContext) {
+        let rows = highlighted_display_rows(preview, cx);
+        let [row] = rows.as_slice() else {
+            panic!("expected one highlighted preview row, got {rows:?}");
+        };
+        let text = preview.read_with(cx, |editor, cx| editor.text(cx));
+        assert_eq!(text.lines().nth(*row as usize), Some(expected));
+    }
+
+    fn scroll_y(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> f64 {
+        editor.update(cx, |editor, cx| editor.scroll_position(cx).y)
     }
 
     fn highlighted_display_rows(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<u32> {
