@@ -983,6 +983,11 @@ impl<D: PickerDelegate> Picker<D> {
         cx.notify();
     }
 
+    /// Discard a queued confirmation without cancelling the search for a reopenable picker.
+    pub fn cancel_pending_confirmation(&mut self) {
+        self.confirm_on_update = None;
+    }
+
     pub fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.delegate.should_dismiss() {
             self.select_instead_of_open = false;

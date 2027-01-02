@@ -150,6 +150,7 @@ impl ModalView for OutlineView {
     ) -> DismissDecision {
         self.picker.update(cx, |picker, cx| {
             picker.delegate.pending_reveal = None;
+            picker.cancel_pending_confirmation();
             picker.delegate.restore_active_editor(window, cx)
         });
         DismissDecision::Dismiss(true)
@@ -1437,6 +1438,33 @@ mod tests {
 
         cx.dispatch_action(menu::Confirm);
 
+        assert_single_caret_at_row(&editor, 201, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_reopen_does_not_replay_queued_confirmation(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(menu::Confirm), cx);
+            window.dispatch_action(Box::new(menu::Cancel), cx);
+        });
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<OutlineView>(cx).is_none()
+        }));
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<OutlineView>(cx).is_some()
+        }));
+        assert_single_caret_at_row(&editor, 0, cx);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        cx.dispatch_action(menu::Confirm);
         assert_single_caret_at_row(&editor, 201, cx);
     }
 
